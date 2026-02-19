@@ -189,6 +189,8 @@ static const char ixgbe_priv_flags_strings[][ETH_GSTRING_LEN] = {
 	"mdd-disable-vf",
 #define IXGBE_PRIV_LINK_DOWN_ON_CLOSE	BIT(3)
 	"link-down-on-close",
+#define IXGBE_PRIV_FLAGS_DISABLE_RSS	BIT(4)
+	"disable-rss",
 };
 
 #define IXGBE_PRIV_FLAGS_STR_LEN ARRAY_SIZE(ixgbe_priv_flags_strings)
@@ -5237,6 +5239,8 @@ static u32 ixgbe_get_priv_flags(struct net_device *netdev)
 #endif
 	if (adapter->flags2 & IXGBE_FLAG2_AUTO_DISABLE_VF)
 		priv_flags |= IXGBE_PRIV_FLAGS_AUTO_DISABLE_VF;
+	if (adapter->flags2 & IXGBE_FLAG2_DISABLE_RSS)
+		priv_flags |= IXGBE_PRIV_FLAGS_DISABLE_RSS;
 
 	if (adapter->flags2 & IXGBE_FLAG2_LINK_DOWN_ON_CLOSE)
 		priv_flags |= IXGBE_PRIV_LINK_DOWN_ON_CLOSE;
@@ -5330,6 +5334,10 @@ static int ixgbe_set_priv_flags(struct net_device *netdev, u32 priv_flags)
 			return -EOPNOTSUPP;
 		}
 	}
+
+	flags2 &= ~IXGBE_FLAG2_DISABLE_RSS;
+	if (priv_flags & IXGBE_PRIV_FLAGS_DISABLE_RSS)
+		 flags2 |= IXGBE_FLAG2_DISABLE_RSS;
 
 	if (flags != adapter->flags) {
 		adapter->flags = flags;
