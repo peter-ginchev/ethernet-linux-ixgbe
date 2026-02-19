@@ -167,22 +167,23 @@ unlock:
 }
 
 int ixgbe_get_ethtool_filter_all(struct ixgbe_adapter *adapter,
-				 struct ethtool_rxnfc *cmd, u32 *rule_locs)
+				 struct ethtool_rxnfc *cmd, u32 *rule_locs,
+				 u32 max_rules)
 {
 	struct ixgbe_rx_filter *filter;
 	struct hlist_node *node2;
-	int fdir_count, cnt = 0;
+	int fdir_count, cnt = cmd->rule_cnt;
 	int err = 0;
 
 	/* report total rule count */
 	fdir_count = (1024 << adapter->fdir_pballoc) - 2;
-	cmd->data = fdir_count;
+	cmd->data += fdir_count;
 
 	spin_lock(&adapter->fdir_perfect_lock);
 
 	hlist_for_each_entry_safe(filter, node2,
 				  &adapter->filter_list, filter_node) {
-		if (cnt == cmd->rule_cnt) {
+		if (cnt >= max_rules) {
 			err = -EMSGSIZE;
 			goto unlock;
 		}
@@ -409,6 +410,10 @@ static int ixgbe_add_ethtool_fdir_entry(struct ixgbe_adapter *adapter,
 	/* Don't allow indexes to exist outside of available space */
 	if (fsp->location >= ((1024 << adapter->fdir_pballoc) - 2)) {
 		e_err(drv, "Location out of range\n");
+		return -EINVAL;
+	}
+	if (fsp->location == IXGBE_ETYPE_FDIR_LOC_IDX) {
+		e_warn(drv, "Loc %d is used by L2 Etype filtering\n", fsp->location);
 		return -EINVAL;
 	}
 
