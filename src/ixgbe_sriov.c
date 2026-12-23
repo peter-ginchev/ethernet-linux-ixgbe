@@ -58,6 +58,10 @@ static int __ixgbe_enable_sriov(struct ixgbe_adapter *adapter,
 		return -EINVAL;
 	}
 #endif /* HAVE_XDP_SUPPORT */
+	if (adapter->flags2 & IXGBE_FLAG2_DISABLE_RSS) {
+		e_warn(probe, "SRIOV is not supported with RSS disabled\n");
+		return -EINVAL;
+	}
 
 	adapter->flags |= IXGBE_FLAG_SRIOV_ENABLED;
 

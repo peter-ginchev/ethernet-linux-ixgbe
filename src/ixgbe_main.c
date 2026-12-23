@@ -5108,6 +5108,13 @@ static void ixgbe_setup_mrqc(struct ixgbe_adapter *adapter)
 	u32 vfmrqc = 0;
 
 	if (adapter->flags2 & IXGBE_FLAG2_DISABLE_RSS) {
+		u8 tcs = netdev_get_num_tc(adapter->netdev);
+
+		if (tcs > 4)
+			mrqc = IXGBE_MRQC_RT8TCEN;
+		else if (tcs > 1)
+			mrqc = IXGBE_MRQC_RT4TCEN;
+
 		/* RSS is mutually exclusive with UDP fragmentation checksum offload */
 		rxcsum = IXGBE_READ_REG(hw, IXGBE_RXCSUM);
 		rxcsum &= ~IXGBE_RXCSUM_PCSD;

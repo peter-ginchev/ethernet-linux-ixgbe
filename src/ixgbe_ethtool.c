@@ -5548,8 +5548,12 @@ static int ixgbe_set_priv_flags(struct net_device *netdev, u32 priv_flags)
 	}
 
 	flags2 &= ~IXGBE_FLAG2_DISABLE_RSS;
-	if (priv_flags & IXGBE_PRIV_FLAGS_DISABLE_RSS)
-		 flags2 |= IXGBE_FLAG2_DISABLE_RSS;
+	if (priv_flags & IXGBE_PRIV_FLAGS_DISABLE_RSS) {
+		/* We cannot disable RSS if VMDq is enabled */
+		if (flags & IXGBE_FLAG_VMDQ_ENABLED)
+			return -EINVAL;
+		flags2 |= IXGBE_FLAG2_DISABLE_RSS;
+	}
 
 	if (flags != adapter->flags) {
 		adapter->flags = flags;
