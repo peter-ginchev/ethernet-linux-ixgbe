@@ -931,7 +931,6 @@ enum ixgbe_eee_state {
 struct ixgbe_etype_rule {
 	bool in_use;
 	__u16 proto;  /* ethernet protocol */
-	u8 queue;     /* absolute Rx queue index (0..127) */
 	u64 action;
 };
 #define IXGBE_ETYPE_FDIR_LOC_IDX 0

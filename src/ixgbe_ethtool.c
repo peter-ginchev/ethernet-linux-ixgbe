@@ -4218,9 +4218,10 @@ static int ixgbe_add_ethtool_etype_rule(struct ixgbe_adapter *adapter,
 	if (fsp->flow_type != ETHER_FLOW)
 		return -EINVAL;
 
-	/* only exact EtherType match */
-	if (fsp->m_u.ether_spec.h_proto &&
-	    fsp->m_u.ether_spec.h_proto != 0xFFFF)
+	/* only exact EtherType match, no MAC addresses */
+	if (fsp->m_u.ether_spec.h_proto != 0xFFFF ||
+	    !is_zero_ether_addr(fsp->m_u.ether_spec.h_dest) ||
+	    !is_zero_ether_addr(fsp->m_u.ether_spec.h_source))
 		return -EOPNOTSUPP;
 
 	/* IOV not supported */
@@ -4253,7 +4254,6 @@ static int ixgbe_add_ethtool_etype_rule(struct ixgbe_adapter *adapter,
 
 		adapter->etype_user_rule->in_use  = true;
 		adapter->etype_user_rule->proto   = proto;
-		adapter->etype_user_rule->queue   = queue;
 		adapter->etype_user_rule->action  = fsp->ring_cookie;
 	}
 

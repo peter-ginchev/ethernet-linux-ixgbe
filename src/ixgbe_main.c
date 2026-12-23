@@ -7322,6 +7322,7 @@ skip_free:
 static void ixgbe_replay_etype_filters(struct ixgbe_adapter *adapter)
 {
 	unsigned long flags;
+	u32 ring;
 
 	spin_lock_irqsave(&adapter->etype_lock, flags);
 	if (!adapter->etype_user_rule->in_use) {
@@ -7329,9 +7330,16 @@ static void ixgbe_replay_etype_filters(struct ixgbe_adapter *adapter)
 		return;
 	}
 
+	ring = ethtool_get_flow_spec_ring(adapter->etype_user_rule->action);
+	if (ring >= adapter->num_rx_queues) {
+		spin_unlock_irqrestore(&adapter->etype_lock, flags);
+		e_err(drv, "EType filter restore failed, ring:%u\n", ring);
+		return;
+	}
+
 	ixgbe_write_etype_filter(adapter, IXGBE_ETQF_FILTER_USER,
 				adapter->etype_user_rule->proto,
-				adapter->etype_user_rule->queue,
+				adapter->rx_ring[ring]->reg_idx,
 				0, false, 0);
 	spin_unlock_irqrestore(&adapter->etype_lock, flags);
 }
