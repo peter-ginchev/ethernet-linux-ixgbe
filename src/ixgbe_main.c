@@ -10402,7 +10402,13 @@ static void ixgbe_check_hang_subtask(struct ixgbe_adapter *adapter)
 		/* get one bit for every active tx/rx interrupt vector */
 		for (int i = 0; i < adapter->num_q_vectors; i++) {
 			struct ixgbe_q_vector *qv = adapter->q_vector[i];
-			if (qv->rx.ring || qv->tx.ring)
+			bool active = qv->rx.ring;
+			struct ixgbe_ring *ring;
+
+			/* a Tx only vector with nothing to clean can't hang */
+			ixgbe_for_each_ring(ring, qv->tx)
+				active |= ring->next_to_use != ring->next_to_clean;
+			if (active)
 				eics |= ((u64)1 << i);
 		}
 	}
