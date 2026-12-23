@@ -175,8 +175,7 @@ static bool ixgbe_cache_ring_dcb(struct ixgbe_adapter *adapter)
 {
 	int tc, offset, rss_i, i;
 	unsigned int tx_idx, rx_idx;
-	struct net_device *dev = adapter->netdev;
-	u8 num_tcs = netdev_get_num_tc(dev);
+	u8 num_tcs = ixgbe_dcb_tcs(adapter);
 
 	if (num_tcs <= 1)
 		return false;
@@ -265,6 +264,87 @@ static bool ixgbe_cache_ring_vmdq(struct ixgbe_adapter *adapter)
 	return true;
 }
 
+/* First HW Tx queue of a TC, for tc == num_tc it is the end of the last one.
+ * Fixed by the MTQC mode (4 or 8 TCs), same as in ixgbe_get_first_reg_idx().
+ */
+static u8 ixgbe_tx_prio_first_queue(u8 num_tc, u8 tc)
+{
+	static const u8 first[2][IXGBE_DCB_MAX_TRAFFIC_CLASS + 1] = {
+		{ 0, 64, 96, 112, 128 },
+		{ 0, 32, 64, 80, 96, 104, 112, 120, 128 },
+	};
+
+	return first[num_tc > 4][tc];
+}
+
+/* The TC of a stack queue and of its XDP ring, TC0 if mqprio left it out */
+static u8 ixgbe_tx_prio_tc(u8 num_tc, const struct netdev_tc_txq *txq,
+			   int queue)
+{
+	u8 tc;
+
+	for (tc = 0; tc < num_tc; tc++)
+		if (queue >= txq[tc].offset &&
+		    queue < txq[tc].offset + txq[tc].count)
+			return tc;
+
+	return 0;
+}
+
+/**
+ * ixgbe_tx_prio_fits - Check that each TC has enough HW queues for its rings
+ * @adapter: board private structure
+ * @num_tc: number of TCs
+ * @txq: stack queues of each TC
+ * @num_xdp: number of XDP rings
+ **/
+bool ixgbe_tx_prio_fits(struct ixgbe_adapter *adapter, u8 num_tc,
+			const struct netdev_tc_txq *txq, int num_xdp)
+{
+	int rings[IXGBE_DCB_MAX_TRAFFIC_CLASS] = { 0 };
+	int i;
+
+	for (i = 0; i < adapter->num_tx_queues; i++)
+		rings[ixgbe_tx_prio_tc(num_tc, txq, i)]++;
+	for (i = 0; i < num_xdp; i++)
+		rings[i < adapter->num_tx_queues ?
+		      ixgbe_tx_prio_tc(num_tc, txq, i) : 0]++;
+
+	for (i = 0; i < num_tc; i++)
+		if (rings[i] > ixgbe_tx_prio_first_queue(num_tc, i + 1) -
+			       ixgbe_tx_prio_first_queue(num_tc, i))
+			return false;
+
+	/* all Rx is in TC0 */
+	return adapter->num_rx_queues <= (num_tc > 4 ? 16 : 32);
+}
+
+static void ixgbe_cache_tx_ring_prio(struct ixgbe_adapter *adapter)
+{
+	const struct netdev_tc_txq *txq = adapter->netdev->tc_to_txq;
+	u8 num_tc = netdev_get_num_tc(adapter->netdev);
+	u8 next[IXGBE_DCB_MAX_TRAFFIC_CLASS];
+	u8 tc;
+	int i;
+
+	for (tc = 0; tc < num_tc; tc++)
+		next[tc] = ixgbe_tx_prio_first_queue(num_tc, tc);
+
+	for (i = 0; i < adapter->num_tx_queues; i++) {
+		tc = ixgbe_tx_prio_tc(num_tc, txq, i);
+		adapter->tx_ring[i]->dcb_tc = tc;
+		adapter->tx_ring[i]->reg_idx = next[tc]++;
+	}
+
+	/* AF_XDP sends on the ring of its queue, XDP_TX on the ring of its CPU */
+	for (i = 0; i < adapter->num_xdp_queues; i++) {
+		tc = i < adapter->num_tx_queues ?
+		     ixgbe_tx_prio_tc(num_tc, txq, i) : 0;
+		adapter->xdp_ring[i]->dcb_tc = tc;
+		adapter->xdp_ring[i]->reg_idx = next[tc]++;
+	}
+}
+
 /**
  * ixgbe_cache_ring_rss - Descriptor ring to register mapping for RSS
  * @adapter: board private structure to initialize
@@ -278,6 +358,10 @@ static bool ixgbe_cache_ring_rss(struct ixgbe_adapter *adapter)
 
 	for (i = 0; i < adapter->num_rx_queues; i++) {
 		adapter->rx_ring[i]->reg_idx = i;
+	}
+	if (ixgbe_tx_prio_enabled(adapter)) {
+		ixgbe_cache_tx_ring_prio(adapter);
+		return true;
 	}
 	for (i = 0, reg_idx = 0; i < adapter->num_tx_queues; i++, reg_idx++)
 		adapter->tx_ring[i]->reg_idx = reg_idx;
@@ -479,7 +563,7 @@ static bool ixgbe_set_dcb_queues(struct ixgbe_adapter *adapter)
 	int tcs;
 
 	/* Map queue offset and counts onto allocated tx queues */
-	tcs = netdev_get_num_tc(dev);
+	tcs = ixgbe_dcb_tcs(adapter);
 
 	if (tcs <= 1)
 		return false;
@@ -719,7 +803,9 @@ static bool ixgbe_set_rss_queues(struct ixgbe_adapter *adapter)
 
 		rss_i = f->indices = f->limit;
 
-		if (!(adapter->flags & IXGBE_FLAG_FDIR_PERFECT_CAPABLE))
+		/* ATR would move Rx flows to the queue of their Tx priority */
+		if (!(adapter->flags & IXGBE_FLAG_FDIR_PERFECT_CAPABLE) &&
+		    !ixgbe_tx_prio_enabled(adapter))
 			adapter->flags |= IXGBE_FLAG_FDIR_HASH_CAPABLE;
 	}
 
@@ -1286,6 +1372,7 @@ void ixgbe_set_interrupt_capability(struct ixgbe_adapter *adapter)
 			adapter->hw.fc.requested_mode = adapter->last_lfc_mode;
 
 		adapter->flags &= ~IXGBE_FLAG_DCB_ENABLED;
+		adapter->flags2 &= ~IXGBE_FLAG2_TX_PRIO;
 		adapter->temp_dcb_cfg.pfc_mode_enable = false;
 		adapter->dcb_cfg.pfc_mode_enable = false;
 	}

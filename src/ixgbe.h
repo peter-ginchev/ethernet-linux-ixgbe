@@ -1030,6 +1030,7 @@ struct ixgbe_adapter {
 #define IXGBE_FLAG2_RX_LEGACY			BIT(19)
 #define IXGBE_FLAG2_AUTO_DISABLE_VF		BIT(20)
 #define IXGBE_FLAG2_DISABLE_RSS		BIT(21)
+#define IXGBE_FLAG2_TX_PRIO			BIT(22)
 #define IXGBE_FLAG2_PHY_FW_LOAD_FAILED		BIT(24)
 #define IXGBE_FLAG2_NO_MEDIA			BIT(25)
 #define IXGBE_FLAG2_FWLOG_CAPABLE		BIT(26)
@@ -1205,6 +1206,7 @@ struct ixgbe_adapter {
 #endif
 	struct ixgbe_mac_addr *mac_table;
 	u16 tx_hang_count[IXGBE_MAX_TX_QUEUES];
+	u64 tx_load_time; /* us, of the last Tx load check */
 	u16 lse_mask;
 #ifdef IXGBE_SYSFS
 #ifdef IXGBE_HWMON
@@ -1275,6 +1277,19 @@ struct ixgbe_adapter {
 	struct ixgbe_etype_rule *etype_user_rule;
 	spinlock_t etype_lock; /* protect etype_rules + regs programming */
 };
+
+/* The TCs are from mqprio, for strict Tx priority */
+static inline bool ixgbe_tx_prio_enabled(struct ixgbe_adapter *adapter)
+{
+	return adapter->flags2 & IXGBE_FLAG2_TX_PRIO;
+}
+
+/* TCs that divide the rings and the Rx buffer */
+static inline u8 ixgbe_dcb_tcs(struct ixgbe_adapter *adapter)
+{
+	return ixgbe_tx_prio_enabled(adapter) ?
+		0 : netdev_get_num_tc(adapter->netdev);
+}
 
 static inline unsigned int ixgbe_determine_xdp_q_idx(unsigned int cpu)
 {
@@ -1446,6 +1461,8 @@ void ixgbe_fdir_filter_restore(struct ixgbe_adapter *adapter);
 void ixgbe_set_rx_mode(struct net_device *netdev);
 int ixgbe_write_mc_addr_list(struct net_device *netdev);
 int ixgbe_setup_tc(struct net_device *dev, u8 tc);
+bool ixgbe_tx_prio_fits(struct ixgbe_adapter *adapter, u8 num_tc,
+			const struct netdev_tc_txq *txq, int num_xdp);
 void ixgbe_tx_ctxtdesc(struct ixgbe_ring *, u32, u32, u32, u32);
 void ixgbe_do_reset(struct net_device *netdev);
 void ixgbe_write_eitr(struct ixgbe_q_vector *q_vector);

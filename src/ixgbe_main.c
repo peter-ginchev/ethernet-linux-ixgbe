@@ -7179,7 +7179,7 @@ static int ixgbe_lpbthresh(struct ixgbe_adapter *adapter, int __maybe_unused pb)
 static void ixgbe_pbthresh_setup(struct ixgbe_adapter *adapter)
 {
 	struct ixgbe_hw *hw = &adapter->hw;
-	int num_tc = netdev_get_num_tc(adapter->netdev);
+	int num_tc = ixgbe_dcb_tcs(adapter);
 	int i;
 
 	if (!num_tc)
@@ -7203,7 +7203,7 @@ static void ixgbe_configure_pb(struct ixgbe_adapter *adapter)
 {
 	struct ixgbe_hw *hw = &adapter->hw;
 	int hdrm;
-	u8 tc = netdev_get_num_tc(adapter->netdev);
+	u8 tc = ixgbe_dcb_tcs(adapter);
 
 	if (adapter->flags & IXGBE_FLAG_FDIR_HASH_CAPABLE ||
 	    adapter->flags & IXGBE_FLAG_FDIR_PERFECT_CAPABLE)
@@ -7349,12 +7349,54 @@ static inline bool ixgbe_is_eee_enabled(struct ixgbe_adapter *adapter)
 	return (adapter->eee_state == IXGBE_EEE_ENABLED);
 }
 
+static void ixgbe_configure_tx_prio(struct ixgbe_adapter *adapter)
+{
+	/* a strict TC sends without credits, all are in one bandwidth group */
+	u16 credits[IXGBE_DCB_MAX_TRAFFIC_CLASS] = { 0 };
+	u8 bwg_id[IXGBE_DCB_MAX_TRAFFIC_CLASS] = { 0 };
+	u8 tsa[IXGBE_DCB_MAX_TRAFFIC_CLASS];
+	u8 map[IXGBE_DCB_MAX_USER_PRIORITY] = { 0 };
+	u8 num_tc = netdev_get_num_tc(adapter->netdev);
+	struct ixgbe_hw *hw = &adapter->hw;
+	int i, size_kb;
+
+	if (!ixgbe_tx_prio_enabled(adapter))
+		return;
+
+	size_kb = IXGBE_TXPBSIZE_MAX / 1024 / num_tc;
+	for (i = 0; i < num_tc; i++) {
+		IXGBE_WRITE_REG(hw, IXGBE_TXPBSIZE(i),
+				size_kb << IXGBE_TXPBSIZE_SHIFT);
+		IXGBE_WRITE_REG(hw, IXGBE_TXPBTHRESH(i),
+				size_kb - IXGBE_TXPKT_SIZE_MAX);
+	}
+
+	/* Two arbiters choose the TC, for the descriptor fetch and for the wire.
+	 * The E610 has the registers of the 82599, but ixgbe_dcb_hw_config()
+	 * skips it, so they are set up here.
+	 */
+	memset(tsa, ixgbe_dcb_tsa_strict, sizeof(tsa));
+	ixgbe_dcb_config_tx_desc_arbiter_82599(hw, credits, credits, bwg_id,
+					       tsa);
+	ixgbe_dcb_config_tx_data_arbiter_82599(hw, credits, credits, bwg_id,
+					       tsa, map);
+
+	/* all the queues of a strict TC must be low latency */
+	for (i = 0; i < 4; i++)
+		IXGBE_WRITE_REG(hw, IXGBE_TXLLQ(i), ~0U);
+
+	/* RSS bits of each TC, the default is for 16 queues */
+	i = fls(adapter->ring_feature[RING_F_RSS].indices - 1);
+	IXGBE_WRITE_REG(hw, IXGBE_RQTC, i * 0x11111111);
+}
+
 static void ixgbe_configure(struct ixgbe_adapter *adapter)
 {
 	struct ixgbe_hw *hw = &adapter->hw;
 
 	ixgbe_configure_pb(adapter);
 	ixgbe_configure_dcb(adapter);
+	ixgbe_configure_tx_prio(adapter);
 
 	/*
 	 * We must restore virtualization before VLANs or else
@@ -9946,6 +9988,59 @@ static int ixgbe_ndo_get_vf_stats(struct net_device *netdev, int vf,
 }
 #endif /* HAVE_VF_STATS */
 
+/* True if @bytes in @packets took more than 90% of the link for @us */
+static bool ixgbe_tx_link_full(u32 link_speed, u64 bytes, u64 packets, u64 us)
+{
+	u64 mbps;
+
+	switch (link_speed) {
+	case IXGBE_LINK_SPEED_10GB_FULL:
+		mbps = 10000;
+		break;
+	case IXGBE_LINK_SPEED_5GB_FULL:
+		mbps = 5000;
+		break;
+	case IXGBE_LINK_SPEED_2_5GB_FULL:
+		mbps = 2500;
+		break;
+	case IXGBE_LINK_SPEED_1GB_FULL:
+		mbps = 1000;
+		break;
+	case IXGBE_LINK_SPEED_100_FULL:
+		mbps = 100;
+		break;
+	default:
+		return false;
+	}
+
+	/* each packet has 20 more bytes of preamble and gap */
+	return (bytes + packets * 20) * 8 * 10 > mbps * us * 9;
+}
+
+/* A TC that fills the link stops the TCs below it, this is no Tx hang */
+static void ixgbe_tx_prio_check_load(struct ixgbe_adapter *adapter,
+				     u64 bytes, u64 packets)
+{
+	int top = netdev_get_num_tc(adapter->netdev) - 1;
+	u64 now = ktime_to_us(ktime_get());
+	u64 us = now - adapter->tx_load_time;
+	int i;
+
+	adapter->tx_load_time = now;
+	if (!ixgbe_tx_prio_enabled(adapter) ||
+	    !ixgbe_tx_link_full(adapter->link_speed, bytes, packets, us))
+		return;
+
+	for (i = 0; i < adapter->num_tx_queues; i++)
+		if (adapter->tx_ring[i]->dcb_tc < top)
+			clear_bit(__IXGBE_HANG_CHECK_ARMED,
+				  adapter->tx_ring[i]->state);
+	for (i = 0; i < adapter->num_xdp_queues; i++)
+		if (adapter->xdp_ring[i]->dcb_tc < top)
+			clear_bit(__IXGBE_HANG_CHECK_ARMED,
+				  adapter->xdp_ring[i]->state);
+}
+
 /**
  * ixgbe_update_stats - Update the board statistics counters.
  * @adapter: board private structure
@@ -9965,6 +10060,7 @@ void ixgbe_update_stats(struct ixgbe_adapter *adapter)
 	u64 alloc_rx_page_failed = 0, alloc_rx_buff_failed = 0;
 	u64 alloc_rx_page = 0;
 	u64 bytes = 0, packets = 0, hw_csum_rx_error = 0;
+	u64 gotc = hwstats->gotc, gptc = hwstats->gptc;
 
 	if (test_bit(__IXGBE_DOWN, adapter->state) ||
 	    test_bit(__IXGBE_RESETTING, adapter->state))
@@ -10167,6 +10263,8 @@ void ixgbe_update_stats(struct ixgbe_adapter *adapter)
 	hwstats->gptc -= xon_off_tot;
 	hwstats->mptc -= xon_off_tot;
 	hwstats->gotc -= (xon_off_tot * (ETH_ZLEN + ETH_FCS_LEN));
+	ixgbe_tx_prio_check_load(adapter, hwstats->gotc - gotc,
+				 hwstats->gptc - gptc);
 	hwstats->ruc += IXGBE_READ_REG(hw, IXGBE_RUC);
 	hwstats->rfc += IXGBE_READ_REG(hw, IXGBE_RFC);
 	hwstats->rjc += IXGBE_READ_REG(hw, IXGBE_RJC);
@@ -12980,10 +13078,84 @@ static LIST_HEAD(ixgbe_block_cb_list);
 
 #endif
 #ifdef TC_MQPRIO_HW_OFFLOAD_MAX
+static int ixgbe_setup_tx_prio(struct net_device *dev,
+			       struct tc_mqprio_qopt *mqprio)
+{
+	struct ixgbe_adapter *adapter = netdev_priv(dev);
+	struct netdev_tc_txq txq[IXGBE_DCB_MAX_TRAFFIC_CLASS];
+	int i, j, max_tcs;
+
+	switch (adapter->hw.mac.type) {
+	case ixgbe_mac_82599EB:
+	case ixgbe_mac_X550:
+	case ixgbe_mac_E610:
+		max_tcs = 8;
+		break;
+	case ixgbe_mac_X540:
+		max_tcs = 4;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	if (adapter->flags & IXGBE_FLAG_VMDQ_ENABLED) {
+		e_warn(probe, "mqprio is not supported with SRIOV or VMDq\n");
+		return -EINVAL;
+	}
+
+	if (mqprio->num_tc < 2 || mqprio->num_tc > max_tcs) {
+		e_warn(probe, "mqprio needs 2 to %d TCs\n", max_tcs);
+		return -EINVAL;
+	}
+
+	for (i = 0; i < mqprio->num_tc; i++) {
+		int end = mqprio->offset[i] + mqprio->count[i];
+
+		if (!mqprio->count[i] || end > adapter->num_tx_queues) {
+			e_warn(probe, "mqprio TC%d has no valid queues\n", i);
+			return -EINVAL;
+		}
+		for (j = 0; j < i; j++)
+			if (mqprio->offset[i] < txq[j].offset + txq[j].count &&
+			    txq[j].offset < end) {
+				e_warn(probe, "mqprio TC%d and TC%d share queues\n",
+				       j, i);
+				return -EINVAL;
+			}
+		txq[i].offset = mqprio->offset[i];
+		txq[i].count = mqprio->count[i];
+	}
+
+	if (!ixgbe_tx_prio_fits(adapter, mqprio->num_tc, txq,
+				adapter->num_xdp_queues)) {
+		e_warn(probe, "too many queues for mqprio with %d TCs\n",
+		       mqprio->num_tc);
+		return -EINVAL;
+	}
+
+	netdev_reset_tc(dev);
+	netdev_set_num_tc(dev, mqprio->num_tc);
+	for (i = 0; i < mqprio->num_tc; i++)
+		netdev_set_tc_queue(dev, i, txq[i].count, txq[i].offset);
+	adapter->flags2 |= IXGBE_FLAG2_TX_PRIO;
+
+	return ixgbe_setup_tc(dev, mqprio->num_tc);
+}
+
 static int ixgbe_setup_tc_mqprio(struct net_device *dev,
 				 struct tc_mqprio_qopt *mqprio)
 {
 	mqprio->hw = TC_MQPRIO_HW_OFFLOAD_TCS;
+	if (mqprio->num_tc) {
+#if defined(HAVE_NDO_SETUP_TC_REMOVE_TC_TO_NETDEV) && defined(__TC_MQPRIO_MODE_MAX)
+		/* the channel mode has rate limits, which are not set up */
+		if (container_of(mqprio, struct tc_mqprio_qopt_offload,
+				 qopt)->mode != TC_MQPRIO_MODE_DCB)
+			return -EOPNOTSUPP;
+#endif
+		return ixgbe_setup_tx_prio(dev, mqprio);
+	}
+
 	return ixgbe_setup_tc(dev, mqprio->num_tc);
 }
 #endif
@@ -13097,9 +13269,10 @@ int ixgbe_setup_tc(struct net_device *dev, u8 tc)
 {
 	struct ixgbe_adapter *adapter = netdev_priv(dev);
 	struct ixgbe_hw *hw = &adapter->hw;
+	bool tx_prio = tc && ixgbe_tx_prio_enabled(adapter);
 
 	/* Hardware supports up to 8 traffic classes */
-	if (tc > adapter->dcb_cfg.num_tcs.pg_tcs)
+	if (!tx_prio && tc > adapter->dcb_cfg.num_tcs.pg_tcs)
 		return -EINVAL;
 
 	if (tc && hw->mac.type == ixgbe_mac_82598EB &&
@@ -13117,7 +13290,9 @@ int ixgbe_setup_tc(struct net_device *dev, u8 tc)
 
 	ixgbe_clear_interrupt_scheme(adapter);
 
-	if (tc) {
+	if (tx_prio) {
+		/* the TCs are already set, only the rings may change */
+	} else if (tc) {
 #ifdef HAVE_XDP_SUPPORT
 		if (adapter->xdp_prog) {
 			e_warn(probe, "DCB is not supported  with XDP\n");
@@ -13145,6 +13320,7 @@ int ixgbe_setup_tc(struct net_device *dev, u8 tc)
 			adapter->hw.fc.requested_mode = adapter->last_lfc_mode;
 
 		adapter->flags &= ~IXGBE_FLAG_DCB_ENABLED;
+		adapter->flags2 &= ~IXGBE_FLAG2_TX_PRIO;
 
 		adapter->temp_dcb_cfg.pfc_mode_enable = false;
 		adapter->dcb_cfg.pfc_mode_enable = false;
@@ -13877,6 +14053,13 @@ static int ixgbe_xdp_setup(struct net_device *dev, struct bpf_prog *prog)
 
 		if (frame_size > ixgbe_rx_bufsz(ring))
 			return -EINVAL;
+	}
+
+	if (prog && ixgbe_tx_prio_enabled(adapter) &&
+	    !ixgbe_tx_prio_fits(adapter, netdev_get_num_tc(dev), dev->tc_to_txq,
+				min_t(int, IXGBE_MAX_XDP_QS, nr_cpu_ids))) {
+		e_warn(probe, "too many queues for XDP with mqprio\n");
+		return -EINVAL;
 	}
 
 	old_prog = xchg(&adapter->xdp_prog, prog);

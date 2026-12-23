@@ -2860,7 +2860,9 @@ static int ixgbe_setup_desc_rings(struct ixgbe_adapter *adapter)
 	tx_ring->queue_index = 0;
 	tx_ring->dev = ixgbe_pf_to_dev(adapter);
 	tx_ring->netdev = adapter->netdev;
-	tx_ring->reg_idx = adapter->tx_ring[0]->reg_idx;
+	/* the test runs without TCs, where only queues 0-63 are valid */
+	tx_ring->reg_idx = ixgbe_tx_prio_enabled(adapter) ?
+			   0 : adapter->tx_ring[0]->reg_idx;
 
 	err = ixgbe_setup_tx_resources(tx_ring);
 	if (err)
@@ -4858,6 +4860,10 @@ static int ixgbe_set_channels(struct net_device *dev,
 	/* verify the number of channels does not exceed hardware limits */
 	if (count > ixgbe_max_channels(adapter))
 		return -EINVAL;
+
+	/* mqprio has the queues of each TC, it must be removed first */
+	if (ixgbe_tx_prio_enabled(adapter))
+		return -EBUSY;
 
 	/* update feature limits from largest to smallest supported values */
 	adapter->ring_feature[RING_F_FDIR].limit = count;
